@@ -1,1255 +1,388 @@
-import streamlit as st
-import pandas as pd
+"""JUPITOR | Celestial Gravity & Galilean Moons Laboratory
+A Streamlit mission-control interface for planetary exploration.
+
+Orbital positions are simplified Keplerian estimates for visualization,
+not precision navigation or operational spacecraft telemetry.
+"""
+from datetime import datetime, timezone
+import math
+
 import numpy as np
-import requests
-import sqlite3
-from datetime import datetime, timedelta
-import hashlib
-import json
-import smtplib
-from email.message import EmailMessage
-import base64
-
-# Optional imports – app works without them
-try:
-    from streamlit_autorefresh import st_autorefresh
-    AUTO_REFRESH = True
-except ImportError:
-    AUTO_REFRESH = False
-
-try:
-    import feedparser
-    RSS_AVAILABLE = True
-except ImportError:
-    RSS_AVAILABLE = False
-
-# ------------------------------------------------------------------
-# PAGE CONFIG (must be first)
-# ------------------------------------------------------------------
-st.set_page_config(page_title="Trading App", page_icon="📈", layout="wide")
-
-# ------------------------------------------------------------------
-# VERCEL SPEED INSIGHTS (optional)
-# ------------------------------------------------------------------
-st.components.v1.html("""
-    <script>
-        (function() {
-            var script = document.createElement('script');
-            script.defer = true;
-            script.src = '/_vercel/speed-insights/script.js';
-            document.head.appendChild(script);
-        })();
-    </script>
-""", height=0)
-
-if AUTO_REFRESH:
-    st_autorefresh(interval=30000, key="datarefresh")
-
-# ------------------------------------------------------------------
-# GLOBAL CONSTANTS
-# ------------------------------------------------------------------
-CRYPTO_COINS = ["bitcoin", "ethereum", "ripple", "cardano", "solana"]
-CRYPTO_NAMES = {"bitcoin": "BTC", "ethereum": "ETH", "ripple": "XRP",
-                "cardano": "ADA", "solana": "SOL"}
-
-# ------------------------------------------------------------------
-# DATABASE SETUP
-# ------------------------------------------------------------------
-def init_db():
-    conn = sqlite3.connect("trading_app.db")
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users
-                 (username TEXT PRIMARY KEY, password_hash TEXT, role TEXT DEFAULT 'user')''')
-    try:
-        c.execute("ALTER TABLE users ADD COLUMN email TEXT")
-    except sqlite3.OperationalError:
-        pass
-    # Default admin account
-    c.execute("SELECT COUNT(*) FROM users WHERE username='admin'")
-    if c.fetchone()[0] == 0:
-        admin_hash = hashlib.sha256("admin123".encode()).hexdigest()
-        c.execute("INSERT INTO users (username, password_hash, email, role) VALUES (?, ?, ?, 'admin')",
-                  ("admin", admin_hash, "admin@example.com"))
-    else:
-        c.execute("UPDATE users SET email='admin@example.com' WHERE username='admin' AND email IS NULL")
-
-    # Guest account for non-authenticated users (no password)
-    c.execute("SELECT COUNT(*) FROM users WHERE username='guest'")
-    if c.fetchone()[0] == 0:
-        c.execute("INSERT INTO users (username, password_hash, email, role) VALUES (?, ?, ?, 'guest')",
-                  ("guest", "", "guest@example.com"))
-
-    c.execute('''CREATE TABLE IF NOT EXISTS forex_quotes
-                 (timestamp TEXT, pair TEXT, rate REAL)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS wallet_transactions
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  username TEXT, type TEXT, amount REAL,
-                  phone TEXT, provider TEXT, reference TEXT,
-                  status TEXT, timestamp TEXT)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS trades
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                  username TEXT,
-                  symbol TEXT,
-                  trade_type TEXT,
-                  open_price REAL,
-                  amount REAL,
-                  leverage REAL DEFAULT 1,
-                  stop_loss REAL,
-                  take_profit REAL,
-                  timestamp TEXT,
-                  status TEXT DEFAULT 'open',
-                  close_price REAL,
-                  close_timestamp TEXT,
-                  pnl REAL DEFAULT 0)''')
-    c.execute('''CREATE TABLE IF NOT EXISTS alerts
-                 (username TEXT,
-                  symbol TEXT,
-                  price REAL,
-                  direction TEXT)''')
-    conn.commit()
-    return conn
-
-def get_db_connection():
-    return sqlite3.connect("trading_app.db")
-
-init_db()
-
-# ------------------------------------------------------------------
-# AUTHENTICATION & 2FA
-# ------------------------------------------------------------------
-def authenticate(username, password):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("SELECT password_hash, role FROM users WHERE username=?", (username,))
-    row = c.fetchone()
-    if row:
-        db_hash, role = row
-        if hashlib.sha256(password.encode()).hexdigest() == db_hash:
-            return True, role
-    # Fallback demo (for development only – move to secrets in production)
-    if username == "demo" and hashlib.sha256("demo".encode()).hexdigest() == hashlib.sha256(password.encode()).hexdigest():
-        return True, "user"
-    return False, None
-
-def send_otp(email):
-    otp = str(np.random.randint(100000, 999999))
-    st.session_state.otp = otp
-    send_email_notification(email, "Your OTP", f"Your one‑time password is: {otp}")
-    return otp
-
-def add_user(username, password, email, role="user"):
-    conn = get_db_connection()
-    c = conn.cursor()
-    try:
-        pwd_hash = hashlib.sha256(password.encode()).hexdigest()
-        c.execute("INSERT INTO users (username, password_hash, email, role) VALUES (?, ?, ?, ?)",
-                  (username, pwd_hash, email, role))
-        conn.commit()
-        send_email_notification(email, "Account Created", f"Hello {username}, your account has been created.")
-        return True, f"User '{username}' added."
-    except sqlite3.IntegrityError:
-        return False, "Username already exists."
-
-def update_user_email(username, new_email):
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("UPDATE users SET email=? WHERE username=?", (new_email, username))
-    conn.commit()
-    return True
-
-def delete_user(username):
-    if username == "admin":
-        return False, "Cannot delete admin account."
-    conn = get_db_connection()
-    c = conn.cursor()
-    c.execute("DELETE FROM users WHERE username=?", (username,))
-    conn.commit()
-    return True, f"User '{username}' deleted."
-
-def get_all_users():
-    conn = get_db_connection()
-    return pd.read_sql_query("SELECT username, role, email FROM users", conn)
-
-# ------------------------------------------------------------------
-# EMAIL
-# ------------------------------------------------------------------
-def send_email_notification(to_email, subject, body):
-    try:
-        sender = st.secrets["email_sender"]
-        password = st.secrets["email_password"]
-        smtp_server = st.secrets.get("smtp_server", "smtp.gmail.com")
-        smtp_port = st.secrets.get("smtp_port", 587)
-        msg = EmailMessage()
-        msg.set_content(body)
-        msg["Subject"] = subject
-        msg["From"] = sender
-        msg["To"] = to_email
-        with smtplib.SMTP(smtp_server, smtp_port) as server:
-            server.starttls()
-            server.login(sender, password)
-            server.send_message(msg)
-        return True
-    except Exception as e:
-        st.warning(f"Email could not be sent: {e}")
-        return False
-
-# ------------------------------------------------------------------
-# TOAST FALLBACK
-# ------------------------------------------------------------------
-def show_toast(message, type="info"):
-    try:
-        st.toast(message)
-    except AttributeError:
-        if type == "info":
-            st.info(message)
-        elif type == "success":
-            st.success(message)
-        elif type == "warning":
-            st.warning(message)
-        elif type == "error":
-            st.error(message)
-
-# ------------------------------------------------------------------
-# MOBILE WALLET
-# ------------------------------------------------------------------
-class MobileWallet:
-    PROVIDERS = ["M-Pesa (Kenya)", "Airtel Money (Uganda)", "MTN MoMo (Uganda)"]
-
-    @staticmethod
-    def get_balance(username):
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("""SELECT SUM(CASE WHEN type='deposit' THEN amount
-                                     WHEN type='withdrawal' THEN -amount
-                                     WHEN type='trade' THEN amount
-                                     ELSE 0 END)
-                     FROM wallet_transactions
-                     WHERE username=? AND status='completed'""", (username,))
-        row = c.fetchone()
-        return row[0] if row[0] is not None else 0.0
-
-    @staticmethod
-    def deposit_request(username, phone, amount, provider):
-        ref = f"DEP{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute('''INSERT INTO wallet_transactions
-                     (username, type, amount, phone, provider, reference, status, timestamp)
-                     VALUES (?, 'deposit', ?, ?, ?, ?, 'pending', ?)''',
-                  (username, amount, phone, provider, ref, datetime.now().isoformat()))
-        conn.commit()
-        return ref
-
-    @staticmethod
-    def confirm_deposit(reference):
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("UPDATE wallet_transactions SET status='completed' WHERE reference=?", (reference,))
-        conn.commit()
-        return True
-
-    @staticmethod
-    def withdraw_request(username, phone, amount, provider):
-        balance = MobileWallet.get_balance(username)
-        if amount > balance:
-            return None, "Insufficient balance."
-        ref = f"WTH{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute('''INSERT INTO wallet_transactions
-                     (username, type, amount, phone, provider, reference, status, timestamp)
-                     VALUES (?, 'withdrawal', ?, ?, ?, ?, 'pending', ?)''',
-                  (username, amount, phone, provider, ref, datetime.now().isoformat()))
-        conn.commit()
-        return ref, "Withdrawal request submitted."
-
-    @staticmethod
-    def confirm_withdrawal(reference):
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("UPDATE wallet_transactions SET status='completed' WHERE reference=?", (reference,))
-        conn.commit()
-        return True
-
-    @staticmethod
-    def get_transactions(username, limit=20):
-        conn = get_db_connection()
-        return pd.read_sql_query(
-            "SELECT * FROM wallet_transactions WHERE username=? ORDER BY timestamp DESC LIMIT ?",
-            conn, params=(username, limit))
-
-# ------------------------------------------------------------------
-# FOREX ENGINE
-# ------------------------------------------------------------------
-class ForexEngine:
-    PAIRS = ["EUR/USD", "GBP/USD", "USD/JPY", "UGX/USD", "KES/USD", "SSP/USD"]
-
-    @staticmethod
-    def fetch_latest_rates():
-        live_rates = {}
-        try:
-            resp = requests.get("https://api.exchangerate-api.com/v4/latest/USD", timeout=10)
-            resp.raise_for_status()
-            data = resp.json()["rates"]
-            usd_to = data
-            pair_map = {
-                "EUR/USD": "EUR", "GBP/USD": "GBP", "USD/JPY": "JPY",
-                "UGX/USD": "UGX", "KES/USD": "KES", "SSP/USD": "SSP"
-            }
-            for pair, code in pair_map.items():
-                if code in usd_to:
-                    if pair in ["EUR/USD", "GBP/USD"]:
-                        live_rates[pair] = round(1 / usd_to[code], 4)
-                    else:
-                        live_rates[pair] = round(usd_to[code], 4)
-            return live_rates
-        except:
-            return None
-
-    @staticmethod
-    def get_live_data(minutes=60, use_real=True, store_db=True):
-        if use_real:
-            live = ForexEngine.fetch_latest_rates()
-            if live is not None:
-                np.random.seed(42)
-                now = datetime.now()
-                times = [now - timedelta(minutes=i) for i in range(minutes)][::-1]
-                data = {"Time": times}
-                defaults = {"EUR/USD":1.08,"GBP/USD":1.26,"USD/JPY":144.5,
-                            "UGX/USD":3750,"KES/USD":145,"SSP/USD":1100}
-                for pair in ForexEngine.PAIRS:
-                    base = live.get(pair, defaults.get(pair, 1.0))
-                    vol = base * 0.0002
-                    prices = base + np.cumsum(np.random.normal(0, vol, minutes))
-                    data[pair] = np.round(np.maximum(prices, 0.0001), 4)
-                df = pd.DataFrame(data)
-                if store_db:
-                    ForexEngine._store_quotes(live)
-                return df
-        return ForexEngine._simulated_data(minutes)
-
-    @staticmethod
-    def _simulated_data(minutes=60):
-        np.random.seed(42)
-        now = datetime.now()
-        times = [now - timedelta(minutes=i) for i in range(minutes)][::-1]
-        base = {"EUR/USD": 1.08, "GBP/USD": 1.26, "USD/JPY": 144.5,
-                "UGX/USD": 3750, "KES/USD": 145, "SSP/USD": 1100}
-        vol = {"EUR/USD": 0.0003, "GBP/USD": 0.0004, "USD/JPY": 0.02,
-               "UGX/USD": 2, "KES/USD": 0.1, "SSP/USD": 5}
-        data = {"Time": times}
-        for pair in ForexEngine.PAIRS:
-            data[pair] = np.round(base[pair] + np.cumsum(np.random.normal(0, vol[pair], minutes)), 4)
-        return pd.DataFrame(data)
-
-    @staticmethod
-    def _store_quotes(rates):
-        conn = get_db_connection()
-        c = conn.cursor()
-        ts = datetime.now().isoformat()
-        for pair, rate in rates.items():
-            if rate is not None:
-                c.execute("INSERT INTO forex_quotes VALUES (?, ?, ?)", (ts, pair, rate))
-        conn.commit()
-
-    @staticmethod
-    def get_history(pair, limit=100):
-        conn = get_db_connection()
-        df = pd.read_sql_query(
-            "SELECT timestamp, rate FROM forex_quotes WHERE pair=? ORDER BY timestamp DESC LIMIT ?",
-            conn, params=(pair, limit))
-        df["timestamp"] = pd.to_datetime(df["timestamp"])
-        return df.iloc[::-1]
-
-    @staticmethod
-    def get_summary(df):
-        latest = df.iloc[-1]
-        prev = df.iloc[0] if len(df) > 1 else latest
-        summary = []
-        for pair in ForexEngine.PAIRS:
-            cur = latest[pair]
-            change = cur - prev[pair]
-            pct = (change / prev[pair]) * 100 if prev[pair] != 0 else 0
-            summary.append({"Pair": pair, "Last": round(cur, 4),
-                            "Change": round(change, 4), "Change %": f"{pct:.2f}%"})
-        return pd.DataFrame(summary)
-
-    @staticmethod
-    def get_correlation_matrix(df):
-        returns = df[ForexEngine.PAIRS].pct_change().dropna()
-        return returns.corr().round(2)
-
-    @staticmethod
-    def get_volume(minutes=60):
-        np.random.seed(99)
-        now = datetime.now()
-        times = [now - timedelta(minutes=i) for i in range(minutes)][::-1]
-        volume = np.random.randint(500, 5000, minutes)
-        return pd.DataFrame({"Time": times, "Volume": volume})
-
-# ------------------------------------------------------------------
-# TECHNICAL INDICATORS
-# ------------------------------------------------------------------
-class TradingSignals:
-    @staticmethod
-    def compute_rsi(prices, period=14):
-        deltas = np.diff(prices)
-        if len(deltas) < period:
-            return np.full_like(prices, np.nan)
-        up = np.mean(np.maximum(deltas[:period], 0))
-        down = np.mean(np.abs(np.minimum(deltas[:period], 0)))
-        rsi = np.zeros_like(prices)
-        if down == 0:
-            rsi[:period+1] = 100.0
-        else:
-            rs = up / down
-            rsi[:period+1] = 100.0 - 100.0 / (1.0 + rs)
-        for i in range(period, len(deltas)):
-            delta = deltas[i]
-            up = (up * (period-1) + max(delta, 0)) / period
-            down = (down * (period-1) + abs(min(delta, 0))) / period
-            if down == 0:
-                rsi[i+1] = 100.0
-            else:
-                rs = up / down
-                rsi[i+1] = 100.0 - 100.0 / (1.0 + rs)
-        return rsi
-
-    @staticmethod
-    def compute_macd(prices, fast=12, slow=26, signal=9):
-        ema_fast = pd.Series(prices).ewm(span=fast, adjust=False).mean()
-        ema_slow = pd.Series(prices).ewm(span=slow, adjust=False).mean()
-        macd_line = ema_fast - ema_slow
-        signal_line = macd_line.ewm(span=signal, adjust=False).mean()
-        histogram = macd_line - signal_line
-        return macd_line.values, signal_line.values, histogram.values
-
-    @staticmethod
-    def bollinger_bands(prices, window=20, num_std=2):
-        rolling_mean = pd.Series(prices).rolling(window).mean()
-        rolling_std = pd.Series(prices).rolling(window).std()
-        upper_band = rolling_mean + (rolling_std * num_std)
-        lower_band = rolling_mean - (rolling_std * num_std)
-        return rolling_mean.values, upper_band.values, lower_band.values
-
-    @staticmethod
-    def generate_signals(df, pair):
-        prices = df[pair].values
-        if len(prices) < 35:
-            return []
-        rsi = TradingSignals.compute_rsi(prices)
-        macd, signal, hist = TradingSignals.compute_macd(prices)
-        bb_mid, bb_up, bb_low = TradingSignals.bollinger_bands(prices)
-        signals = []
-        last_rsi = rsi[-1]
-        last_macd = macd[-1]
-        last_signal = signal[-1]
-        prev_macd = macd[-2]
-        prev_signal = signal[-2]
-        if last_rsi < 30:
-            signals.append(("BUY", "RSI oversold"))
-        elif last_rsi > 70:
-            signals.append(("SELL", "RSI overbought"))
-        if prev_macd < prev_signal and last_macd > last_signal:
-            signals.append(("BUY", "MACD bullish crossover"))
-        elif prev_macd > prev_signal and last_macd < last_signal:
-            signals.append(("SELL", "MACD bearish crossover"))
-        if prices[-1] < bb_low[-1]:
-            signals.append(("BUY", "Price below lower Bollinger Band"))
-        elif prices[-1] > bb_up[-1]:
-            signals.append(("SELL", "Price above upper Bollinger Band"))
-        return signals
-
-# ------------------------------------------------------------------
-# FORECAST
-# ------------------------------------------------------------------
-def weighted_linear_fit(x, y, tau=7):
-    n = len(x)
-    weights = np.exp(-np.arange(n)[::-1] / tau)
-    W = np.diag(weights)
-    X = np.column_stack([np.ones_like(x), x])
-    XtW = X.T @ W
-    coeffs = np.linalg.solve(XtW @ X, XtW @ (W @ y))
-    return coeffs
-
-class ForexForecast:
-    BASE_PRICES = {
-        "EUR/USD": 1.08, "GBP/USD": 1.26, "USD/JPY": 144.5,
-        "UGX/USD": 3750, "KES/USD": 145, "SSP/USD": 1100
-    }
-    DAILY_VOL = {
-        "EUR/USD": 0.005, "GBP/USD": 0.006, "USD/JPY": 0.25,
-        "UGX/USD": 15, "KES/USD": 0.8, "SSP/USD": 12
-    }
-
-    @staticmethod
-    def generate_daily_history(days=90):
-        np.random.seed(123)
-        dates = pd.date_range(end=datetime.now(), periods=days, freq='D')
-        df = pd.DataFrame(index=dates)
-        for pair in ForexEngine.PAIRS:
-            start = ForexForecast.BASE_PRICES[pair]
-            vol = ForexForecast.DAILY_VOL[pair] * start
-            drift = 0.0001 * start if pair in ["EUR/USD","GBP/USD"] else 0.01
-            rets = np.random.normal(drift, vol, days)
-            prices = start * np.exp(np.cumsum(rets / start))
-            df[pair] = np.round(prices, 4)
-        return df
-
-    @staticmethod
-    def forecast(df, horizon_days, pair):
-        series = df[pair].tail(30)
-        x = np.arange(len(series))
-        y = series.values
-        coeffs = weighted_linear_fit(x, y, tau=7)
-        last_idx = len(series) - 1
-        future_x = np.array([last_idx + d for d in range(1, horizon_days+1)])
-        return np.round(coeffs[0] + coeffs[1] * future_x, 4)
-
-class CryptoForecast:
-    BASE_PRICES = {"bitcoin": 67000, "ethereum": 3400, "ripple": 0.6, "cardano": 0.45, "solana": 170}
-    DAILY_VOL = {"bitcoin": 1500, "ethereum": 120, "ripple": 0.03, "cardano": 0.02, "solana": 8}
-
-    @staticmethod
-    def generate_daily_history(days=90, live_prices=None):
-        np.random.seed(456)
-        dates = pd.date_range(end=datetime.now(), periods=days, freq='D')
-        df = pd.DataFrame(index=dates)
-        for coin in CRYPTO_COINS:
-            start = CryptoForecast.BASE_PRICES[coin]
-            vol = CryptoForecast.DAILY_VOL[coin]
-            drift = 0.0005 * start
-            rets = np.random.normal(drift, vol, days)
-            prices = start + np.cumsum(rets)
-            prices = np.maximum(prices, 0.01)
-            if live_prices and coin in live_prices and live_prices[coin] is not None:
-                prices[-1] = live_prices[coin]
-            df[coin] = np.round(prices, 2)
-        return df
-
-    @staticmethod
-    def forecast(df, horizon_days, coin):
-        series = df[coin].tail(30)
-        x = np.arange(len(series))
-        y = series.values
-        coeffs = weighted_linear_fit(x, y, tau=7)
-        last_idx = len(series) - 1
-        future_x = np.array([last_idx + d for d in range(1, horizon_days+1)])
-        return np.round(coeffs[0] + coeffs[1] * future_x, 2)
-
-# ------------------------------------------------------------------
-# CRYPTO ENGINE
-# ------------------------------------------------------------------
-class CryptoEngine:
-    @staticmethod
-    def fetch_prices():
-        try:
-            ids = ",".join(CRYPTO_COINS)
-            url = f"https://api.coingecko.com/api/v3/simple/price?ids={ids}&vs_currencies=usd&include_24hr_change=true"
-            resp = requests.get(url, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-            prices = []
-            for coin in CRYPTO_COINS:
-                info = data.get(coin, {})
-                prices.append({
-                    "Coin": CRYPTO_NAMES[coin],
-                    "Price (USD)": info.get("usd"),
-                    "24h Change %": round(info.get("usd_24h_change", 0), 2)
-                })
-            return pd.DataFrame(prices)
-        except Exception as e:
-            st.warning(f"Crypto fetch failed: {e}")
-            return None
-
-    @staticmethod
-    def get_historical(coin_id, days=7):
-        url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart?vs_currency=usd&days={days}"
-        try:
-            resp = requests.get(url, timeout=10)
-            resp.raise_for_status()
-            data = resp.json()
-            prices = data["prices"]
-            df = pd.DataFrame(prices, columns=["timestamp", "price"])
-            df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
-            return df.set_index("timestamp")
-        except:
-            return None
-
-# ------------------------------------------------------------------
-# TRADING MODULE (with Stop‑Loss / Take‑Profit)
-# ------------------------------------------------------------------
-class TradingModule:
-    @staticmethod
-    def open_trade(username, symbol, trade_type, amount, open_price, leverage=1,
-                   stop_loss=None, take_profit=None):
-        conn = get_db_connection()
-        c = conn.cursor()
-        ts = datetime.now().isoformat()
-        c.execute('''INSERT INTO trades (username, symbol, trade_type, open_price, amount, leverage,
-                     stop_loss, take_profit, timestamp, status)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')''',
-                  (username, symbol, trade_type, open_price, amount, leverage,
-                   stop_loss, take_profit, ts))
-        conn.commit()
-        return True
-
-    @staticmethod
-    def get_open_positions(username):
-        conn = get_db_connection()
-        return pd.read_sql_query("SELECT * FROM trades WHERE username=? AND status='open'", conn, params=(username,))
-
-    @staticmethod
-    def close_trade(trade_id, close_price):
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("SELECT * FROM trades WHERE id=?", (trade_id,))
-        trade = c.fetchone()
-        if not trade:
-            return False, "Trade not found."
-        id, username, symbol, trade_type, open_price, amount, leverage, sl, tp, ts, status, cp, cts, pnl = trade
-        if status != 'open':
-            return False, "Trade already closed."
-        if trade_type == 'buy':
-            pnl_val = (close_price - open_price) * amount * leverage
-        else:
-            pnl_val = (open_price - close_price) * amount * leverage
-        close_ts = datetime.now().isoformat()
-        c.execute("UPDATE trades SET status='closed', close_price=?, close_timestamp=?, pnl=? WHERE id=?",
-                  (close_price, close_ts, round(pnl_val, 4), trade_id))
-        ref = f"TRD{trade_id}{close_ts}"
-        c.execute('''INSERT INTO wallet_transactions (username, type, amount, phone, provider, reference, status, timestamp)
-                     VALUES (?, 'trade', ?, 'system', 'Trading', ?, 'completed', ?)''',
-                  (username, round(pnl_val, 4), ref, close_ts))
-        conn.commit()
-        return True, f"Trade closed. P&L: ${pnl_val:.2f}"
-
-    @staticmethod
-    def check_stop_loss_take_profit(username):
-        positions = TradingModule.get_open_positions(username)
-        if positions.empty:
-            return
-        for _, pos in positions.iterrows():
-            if pos['symbol'] in ForexEngine.PAIRS:
-                if 'forex_data' not in st.session_state:
-                    continue
-                current_price = st.session_state.forex_data.iloc[-1][pos['symbol']]
-            else:
-                if st.session_state.get('crypto_live_prices') is None:
-                    continue
-                row = st.session_state.crypto_live_prices[st.session_state.crypto_live_prices['Coin'] == CRYPTO_NAMES.get(pos['symbol'], '')]
-                if row.empty:
-                    continue
-                current_price = row.iloc[0]['Price (USD)']
-            sl = pos['stop_loss']
-            tp = pos['take_profit']
-            if sl is not None and sl > 0:
-                if (pos['trade_type'] == 'buy' and current_price <= sl) or \
-                   (pos['trade_type'] == 'sell' and current_price >= sl):
-                    TradingModule.close_trade(pos['id'], current_price)
-                    show_toast(f"Stop‑loss triggered for {pos['symbol']} at {current_price}", type="warning")
-            if tp is not None and tp > 0:
-                if (pos['trade_type'] == 'buy' and current_price >= tp) or \
-                   (pos['trade_type'] == 'sell' and current_price <= tp):
-                    TradingModule.close_trade(pos['id'], current_price)
-                    show_toast(f"Take‑profit triggered for {pos['symbol']} at {current_price}", type="success")
-
-    @staticmethod
-    def get_trade_history(username, limit=30):
-        conn = get_db_connection()
-        return pd.read_sql_query("SELECT * FROM trades WHERE username=? ORDER BY timestamp DESC LIMIT ?",
-                                 conn, params=(username, limit))
-
-# ------------------------------------------------------------------
-# PRICE ALERTS
-# ------------------------------------------------------------------
-def check_price_alerts(username):
-    conn = get_db_connection()
-    alerts = pd.read_sql_query("SELECT * FROM alerts WHERE username=?", conn, params=(username,))
-    for _, alert in alerts.iterrows():
-        symbol = alert['symbol']
-        price_target = alert['price']
-        direction = alert['direction']
-        if symbol in ForexEngine.PAIRS:
-            current = st.session_state.forex_data.iloc[-1][symbol]
-        else:
-            live = st.session_state.crypto_live_prices
-            if live is not None:
-                row = live[live['Coin'] == CRYPTO_NAMES.get(symbol, '')]
-                current = row.iloc[0]['Price (USD)'] if not row.empty else None
-            else:
-                continue
-        if current is not None:
-            if direction == 'above' and current >= price_target:
-                show_toast(f"🚨 {symbol} is now above {price_target}!")
-                c = conn.cursor()
-                c.execute("DELETE FROM alerts WHERE username=? AND symbol=? AND price=? AND direction=?",
-                          (username, symbol, price_target, direction))
-                conn.commit()
-            elif direction == 'below' and current <= price_target:
-                show_toast(f"🚨 {symbol} is now below {price_target}!")
-                c = conn.cursor()
-                c.execute("DELETE FROM alerts WHERE username=? AND symbol=? AND price=? AND direction=?",
-                          (username, symbol, price_target, direction))
-                conn.commit()
-
-# ------------------------------------------------------------------
-# BACKTESTING
-# ------------------------------------------------------------------
-def backtest_rsi_strategy(prices, rsi_period=14, oversold=30, overbought=70):
-    rsi = TradingSignals.compute_rsi(prices, rsi_period)
-    capital = 10000
-    position = 0
-    equity = [capital]
-    for i in range(rsi_period, len(prices)-1):
-        if rsi[i] < oversold and position == 0:
-            position = capital / prices[i]
-            capital = 0
-        elif rsi[i] > overbought and position > 0:
-            capital = position * prices[i]
-            position = 0
-        equity.append(capital + position * prices[i])
-    return equity
-
-# ------------------------------------------------------------------
-# SENTIMENT
-# ------------------------------------------------------------------
-def fetch_market_sentiment():
-    if not RSS_AVAILABLE:
-        return np.random.randint(-3, 4)
-    sentiment_score = 0
-    try:
-        feed = feedparser.parse("https://www.investing.com/rss/news_25.rss")
-        for entry in feed.entries[:5]:
-            if "bull" in entry.title.lower() or "gain" in entry.title.lower():
-                sentiment_score += 1
-            elif "bear" in entry.title.lower() or "drop" in entry.title.lower():
-                sentiment_score -= 1
-    except:
-        sentiment_score = np.random.randint(-3, 4)
-    return sentiment_score
-
-# ------------------------------------------------------------------
-# UI HELPERS
-# ------------------------------------------------------------------
-def show_logo():
-    st.markdown("""
-    <div style="display:flex; justify-content:center;">
-        <svg width="90" height="90" viewBox="0 0 100 100">
-            <defs>
-                <linearGradient id="grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" style="stop-color:#00d2ff;stop-opacity:1" />
-                    <stop offset="100%" style="stop-color:#3a7bd5;stop-opacity:1" />
-                </linearGradient>
-            </defs>
-            <path d="M15,80 A60,60 0 0,1 85,80" stroke="url(#grad)" stroke-width="5" fill="none" stroke-linecap="round"/>
-            <circle cx="50" cy="68" r="6" fill="#ff4b2b" filter="drop-shadow(0 0 6px #ff4b2b)"/>
-        </svg>
-    </div>
-    """, unsafe_allow_html=True)
-
-# ------------------------------------------------------------------
-# SESSION STATE DEFAULTS
-# ------------------------------------------------------------------
-if "authenticated" not in st.session_state:
-    st.session_state.authenticated = False
-if "username" not in st.session_state:
-    st.session_state.username = "guest"
-if "role" not in st.session_state:
-    st.session_state.role = "guest"
-
-# ------------------------------------------------------------------
-# SIDEBAR – ALWAYS VISIBLE, CONDITIONAL AUTH
-# ------------------------------------------------------------------
-with st.sidebar:
-    show_logo()
-
-    if not st.session_state.authenticated:
-        st.markdown("### 🔐 Account")
-        auth_option = st.radio("Select", ["Login", "Create Account"], horizontal=True)
-
-        if auth_option == "Login":
-            with st.form("login_form_sidebar"):
-                username = st.text_input("Username")
-                password = st.text_input("Password", type="password")
-                use_2fa = st.checkbox("Enable 2‑Factor Authentication (OTP)")
-                otp_input = None
-                if use_2fa:
-                    otp_input = st.text_input("OTP (sent to your email)")
-                submitted = st.form_submit_button("🔓 Login")
-                if submitted:
-                    success, role = authenticate(username, password)
-                    if success:
-                        if use_2fa:
-                            if 'otp' not in st.session_state or otp_input != st.session_state.otp:
-                                st.error("Invalid OTP. Request a new one if needed.")
-                                st.stop()
-                        st.session_state.authenticated = True
-                        st.session_state.username = username
-                        st.session_state.role = role
-                        st.rerun()
-                    else:
-                        st.error("Invalid username or password.")
-            if use_2fa and username:
-                if st.button("📧 Send OTP"):
-                    conn = get_db_connection()
-                    c = conn.cursor()
-                    c.execute("SELECT email FROM users WHERE username=?", (username,))
-                    row = c.fetchone()
-                    if row and row[0]:
-                        send_otp(row[0])
-                        st.success("OTP sent to your email.")
-                    else:
-                        st.warning("User email not found.")
-        else:  # Create Account
-            with st.form("register_form_sidebar"):
-                new_username = st.text_input("Choose Username")
-                new_password = st.text_input("Choose Password", type="password")
-                new_email = st.text_input("Email")
-                submitted = st.form_submit_button("🆕 Register")
-                if submitted:
-                    if not new_username or not new_password or not new_email:
-                        st.error("All fields are required.")
-                    else:
-                        success, msg = add_user(new_username, new_password, new_email)
-                        if success:
-                            st.success(msg + " You can now login.")
-                        else:
-                            st.error(msg)
-    else:
-        # Authenticated user sidebar
-        st.write(f"👤 {st.session_state.username} ({st.session_state.role})")
-
-    # Navigation (always visible, even for guests)
-    mode_options = ["📊 Dashboard", "💱 Forex Pro", "🤖 Jup AI", "₿ Crypto Tracker", "📈 Trading", "💳 Mobile Wallet"]
-    if 'mode' not in st.session_state:
-        st.session_state.mode = mode_options[0]
-    mode = st.radio("🧠 Engine", mode_options, index=mode_options.index(st.session_state.mode), key="nav_mode")
-    st.session_state.mode = mode
-
-    if mode == "💱 Forex Pro":
-        if 'use_real_forex' not in st.session_state:
-            st.session_state.use_real_forex = True
-        st.checkbox("Real‑time forex", value=st.session_state.use_real_forex, key="use_real_forex")
-
-    if st.session_state.authenticated:
-        with st.expander("⚙️ Account Settings"):
-            new_email = st.text_input("New email", value="")
-            if st.button("Update Email"):
-                if new_email:
-                    update_user_email(st.session_state.username, new_email)
-                    st.success("Email updated.")
-        if st.session_state.role == "admin":
-            with st.expander("👥 User Management"):
-                st.subheader("Add User")
-                with st.form("admin_add_user"):
-                    new_user = st.text_input("Username")
-                    new_pass = st.text_input("Password", type="password")
-                    new_email = st.text_input("Email")
-                    new_role = st.selectbox("Role", ["user", "admin"])
-                    if st.form_submit_button("Add User"):
-                        if new_user and new_pass and new_email:
-                            success, msg = add_user(new_user, new_pass, new_email, new_role)
-                            if success:
-                                st.success(msg)
-                            else:
-                                st.error(msg)
-                        else:
-                            st.error("All fields required.")
-                st.subheader("Existing Users")
-                users_df = get_all_users()
-                for idx, row in users_df.iterrows():
-                    col1, col2, col3 = st.columns([3,2,1])
-                    with col1:
-                        st.write(f"**{row['username']}** ({row['role']})")
-                    with col2:
-                        st.write(row['email'])
-                    with col3:
-                        if row['username'] != 'admin' and row['username'] != 'guest':
-                            if st.button("🗑️", key=f"del_{row['username']}"):
-                                d_success, d_msg = delete_user(row['username'])
-                                if d_success:
-                                    st.success(d_msg)
-                                else:
-                                    st.error(d_msg)
-                                st.rerun()
-        if st.button("🚪 Logout"):
-            for key in list(st.session_state.keys()):
-                del st.session_state[key]
-            st.rerun()
-
-    st.caption("v12 · PWA Ready")
-
-# ------------------------------------------------------------------
-# DATA INIT (for all users)
-# ------------------------------------------------------------------
-if 'forex_data' not in st.session_state:
-    st.session_state.forex_data = ForexEngine.get_live_data(use_real=True)
-if 'forex_volume' not in st.session_state:
-    st.session_state.forex_volume = ForexEngine.get_volume()
-if 'use_real_forex' not in st.session_state:
-    st.session_state.use_real_forex = True
-if 'forex_daily_hist' not in st.session_state:
-    st.session_state.forex_daily_hist = ForexForecast.generate_daily_history(90)
-if 'crypto_live_prices' not in st.session_state:
-    st.session_state.crypto_live_prices = CryptoEngine.fetch_prices()
-if 'crypto_daily_hist' not in st.session_state:
-    live_dict = {}
-    if st.session_state.crypto_live_prices is not None:
-        for _, row in st.session_state.crypto_live_prices.iterrows():
-            for cid, name in CRYPTO_NAMES.items():
-                if name == row["Coin"]:
-                    live_dict[cid] = row["Price (USD)"]
-    st.session_state.crypto_daily_hist = CryptoForecast.generate_daily_history(90, live_dict)
-
-# Check stop‑loss / take‑profit and alerts for current user
-TradingModule.check_stop_loss_take_profit(st.session_state.username)
-check_price_alerts(st.session_state.username)
-
-# ------------------------------------------------------------------
-# UI THEME
-# ------------------------------------------------------------------
-theme = st.sidebar.radio("🎨 Theme", ["dark", "light"], horizontal=True,
-                         index=0 if st.session_state.get("theme","dark")=="dark" else 1,
-                         key="theme_radio")
-st.session_state.theme = theme
-
-if theme == "light":
-    bg_style = "background: linear-gradient(135deg, #f0f2f6, #ffffff); color: #111;"
-    sidebar_style = "background: rgba(255,255,255,0.9);"
-else:
-    bg_style = "background: linear-gradient(135deg, #0a0a1a, #1a1a3a, #2a2a4a); color: #e0e0e0;"
-    sidebar_style = "background: rgba(20,20,40,0.85); backdrop-filter: blur(12px); border-right: 1px solid rgba(255,255,255,0.1);"
-
-st.markdown(f"""
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+st.set_page_config(
+    page_title="JUPITOR | Celestial Laboratory",
+    page_icon="🪐",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ---------------------------------------------------------------------------
+# DESIGN SYSTEM
+# ---------------------------------------------------------------------------
+st.markdown("""
 <style>
-    .stApp {{ {bg_style} }}
-    section[data-testid="stSidebar"] {{ {sidebar_style} }}
-    h1,h2,h3 {{ font-family: 'Segoe UI', sans-serif; font-weight: 600; background: linear-gradient(90deg, #00d2ff, #3a7bd5); -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text; }}
-    .glass-card {{ background: rgba(255,255,255,0.06); backdrop-filter: blur(16px); border-radius:18px; border:1px solid rgba(255,255,255,0.1); padding:24px; margin:12px 0; box-shadow:0 12px 40px rgba(0,0,0,0.5); }}
-    .metric-box {{ background: rgba(255,255,255,0.1); border-radius:14px; padding:18px; margin:6px 0; text-align:center; font-weight:bold; border:1px solid rgba(255,255,255,0.15); }}
-    div.stButton > button {{ background: linear-gradient(45deg, #ff416c, #ff4b2b); border:none; color:white; padding:12px 28px; font-size:16px; font-weight:bold; border-radius:50px; box-shadow:0 0 20px rgba(255,75,43,0.5); transition:all 0.3s ease; cursor:pointer; letter-spacing:0.5px; text-transform:uppercase; width:100%; border:1px solid rgba(255,255,255,0.2); }}
-    div.stButton > button:hover {{ transform:translateY(-2px); box-shadow:0 0 30px rgba(255,75,43,0.8); }}
-    .stForm button {{ background: linear-gradient(45deg, #00b4db, #0083b0) !important; }}
-</style>""", unsafe_allow_html=True)
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
+:root {
+  --bg:#070b14; --panel:#101827; --panel2:#141f31; --line:rgba(148,163,184,.16);
+  --text:#edf3ff; --muted:#91a1b9; --cyan:#56d9f5; --blue:#7195ff;
+  --gold:#f3bd69; --green:#65dfb2; --red:#ff7d88;
+}
+html, body, [class*="css"] { font-family:'Manrope',sans-serif; }
+.stApp { background:
+  radial-gradient(ellipse at 75% 0%, rgba(40,74,128,.22), transparent 38%),
+  radial-gradient(ellipse at 5% 30%, rgba(17,112,145,.10), transparent 35%), var(--bg);
+  color:var(--text); }
+[data-testid="stHeader"] { background:rgba(7,11,20,.86); }
+[data-testid="stSidebar"] { background:linear-gradient(180deg,#0d1523,#090f1a); border-right:1px solid var(--line); }
+[data-testid="stSidebar"] * { color:var(--text); }
+.block-container { padding-top:1.5rem; padding-bottom:3rem; max-width:1600px; }
+h1,h2,h3 { color:var(--text)!important; letter-spacing:-.035em; }
+h1 { font-size:2.15rem!important; font-weight:800!important; }
+h2 { font-size:1.35rem!important; font-weight:750!important; }
+h3 { font-size:1.02rem!important; font-weight:700!important; }
+p, label, .stMarkdown { color:var(--text); }
+small,.muted { color:var(--muted); }
+div[data-testid="stMetric"] { background:linear-gradient(145deg,rgba(22,34,53,.94),rgba(12,21,35,.94));
+  border:1px solid var(--line); padding:15px 17px; border-radius:15px; min-height:112px; }
+div[data-testid="stMetricLabel"] { color:var(--muted); font-size:.78rem; }
+div[data-testid="stMetricValue"] { color:var(--text); font-family:'DM Mono',monospace; font-size:1.55rem; }
+div[data-testid="stMetricDelta"] { font-size:.75rem; }
+div.stButton > button, div.stDownloadButton > button {
+  border:1px solid rgba(86,217,245,.35); border-radius:10px; background:linear-gradient(120deg,#16334a,#172b47);
+  color:#eafaff; font-weight:700; min-height:2.6rem; transition:all .2s ease;
+}
+div.stButton > button:hover, div.stDownloadButton > button:hover {
+  border-color:var(--cyan); color:white; box-shadow:0 0 22px rgba(86,217,245,.13);
+}
+.stSelectbox [data-baseweb="select"] > div, .stTextInput input {
+  background:#111d2d; border-color:var(--line); color:var(--text); border-radius:9px;
+}
+hr { border-color:var(--line); }
+[data-testid="stDataFrame"] { border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+div[data-testid="stTabs"] button { color:var(--muted); font-weight:700; }
+div[data-testid="stTabs"] button[aria-selected="true"] { color:var(--cyan); }
+.jup-brand { display:flex; align-items:center; gap:12px; padding:6px 2px 20px; }
+.jup-mark { width:42px;height:42px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(145deg,#f6c879,#bb7939);color:#101827;font-size:24px;box-shadow:0 0 28px rgba(243,189,105,.2); }
+.jup-name { font-size:1.18rem;font-weight:800;letter-spacing:.13em;color:#f3f6fc; }
+.jup-sub { font: .63rem 'DM Mono',monospace;color:#91a1b9;letter-spacing:.13em;margin-top:2px; }
+.eyebrow { color:var(--cyan);font:500 .68rem 'DM Mono',monospace;letter-spacing:.18em;text-transform:uppercase; }
+.hero { border:1px solid rgba(113,149,255,.23); border-radius:20px; padding:25px 28px;
+  background:linear-gradient(112deg,rgba(20,38,61,.97),rgba(12,22,37,.92) 58%,rgba(45,39,32,.62));
+  position:relative;overflow:hidden; }
+.hero:after { content:'♃'; position:absolute; right:34px;top:-47px;font-size:190px;line-height:1;
+  color:rgba(243,189,105,.08);pointer-events:none; }
+.hero-title { font-size:2rem;font-weight:800;letter-spacing:-.05em;color:#f4f7ff;margin:8px 0 4px; }
+.hero-copy { color:#aab8cb;font-size:.9rem;max-width:650px;line-height:1.65; }
+.panel { background:linear-gradient(145deg,rgba(18,29,46,.96),rgba(12,21,35,.96));
+  border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin-bottom:12px; }
+.panel-title { color:#eaf1fb;font-size:.95rem;font-weight:800;margin-bottom:5px; }
+.panel-sub { color:var(--muted);font-size:.75rem;line-height:1.5; }
+.pill { display:inline-block;padding:5px 9px;border-radius:99px;font:500 .65rem 'DM Mono',monospace;
+  letter-spacing:.07em;background:rgba(86,217,245,.10);color:var(--cyan);border:1px solid rgba(86,217,245,.2); }
+.pill-gold { background:rgba(243,189,105,.10);color:var(--gold);border-color:rgba(243,189,105,.22); }
+.status-dot { display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:7px;box-shadow:0 0 10px var(--green); }
+.moon-card { border:1px solid var(--line);border-radius:15px;padding:16px;background:rgba(17,28,44,.8);height:100%; }
+.moon-orb { width:42px;height:42px;border-radius:50%;margin-bottom:12px;box-shadow:inset -9px -5px 12px rgba(0,0,0,.35),0 0 22px rgba(255,255,255,.08); }
+.footer { color:#66758b;font: .65rem 'DM Mono',monospace;letter-spacing:.08em;padding-top:24px; }
+@media(max-width:700px){ .hero-title{font-size:1.55rem}.hero{padding:20px}.block-container{padding-left:1rem;padding-right:1rem;} }
+</style>
+""", unsafe_allow_html=True)
 
-# ------------------------------------------------------------------
-# MAIN CONTENT (always visible)
-# ------------------------------------------------------------------
-if mode == "📊 Dashboard":
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.subheader("Dashboard Overview")
-    balance = MobileWallet.get_balance(st.session_state.username)
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric("Wallet Balance", f"${balance:,.2f}")
-    with col2:
-        forex_df = st.session_state.forex_data
-        top_mover = ForexEngine.get_summary(forex_df).sort_values("Change %", key=lambda x: x.str.rstrip('%').astype(float), ascending=False).iloc[0]
-        st.metric("Top Forex Mover", top_mover["Pair"], f"{top_mover['Change %']}%")
-    with col3:
-        crypto_df = st.session_state.crypto_live_prices
-        if crypto_df is not None:
-            best = crypto_df.loc[crypto_df['24h Change %'].idxmax()]
-            st.metric("Top Crypto", best['Coin'], f"{best['24h Change %']}%")
-    sentiment = fetch_market_sentiment()
-    st.metric("Market Sentiment", "Bullish" if sentiment>0 else "Bearish" if sentiment<0 else "Neutral")
-    st.line_chart(forex_df.set_index("Time")[["EUR/USD", "GBP/USD"]])
-    if crypto_df is not None:
-        st.dataframe(crypto_df, use_container_width=True, hide_index=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+# ---------------------------------------------------------------------------
+# SCIENCE DATA AND SIMPLE EPHEMERIS MODEL
+# ---------------------------------------------------------------------------
+PLANETS = {
+    "Mercury": {"a":.387,"period":87.969,"color":"#a8a9ad","diameter":4879,"day":58.6,"moons":0,"type":"Terrestrial"},
+    "Venus": {"a":.723,"period":224.701,"color":"#e8c27a","diameter":12104,"day":243.0,"moons":0,"type":"Terrestrial"},
+    "Earth": {"a":1.0,"period":365.256,"color":"#5b9dff","diameter":12742,"day":1.0,"moons":1,"type":"Terrestrial"},
+    "Mars": {"a":1.524,"period":686.98,"color":"#df8066","diameter":6779,"day":1.03,"moons":2,"type":"Terrestrial"},
+    "Jupiter": {"a":5.203,"period":4332.59,"color":"#d7a77d","diameter":139820,"day":.414,"moons":95,"type":"Gas giant"},
+    "Saturn": {"a":9.537,"period":10759.2,"color":"#dfc58f","diameter":116460,"day":.444,"moons":146,"type":"Gas giant"},
+    "Uranus": {"a":19.191,"period":30688.5,"color":"#82cbd0","diameter":50724,"day":-.718,"moons":28,"type":"Ice giant"},
+    "Neptune": {"a":30.07,"period":60182,"color":"#557ce2","diameter":49244,"day":.671,"moons":16,"type":"Ice giant"},
+}
+MOONS = {
+    "Io": {"radius":1821.6,"distance":421700,"period":1.769,"color":"#e6b84d","diameter":3643,"note":"Volcanically active; tidal heating drives hundreds of volcanoes."},
+    "Europa": {"radius":1560.8,"distance":671100,"period":3.551,"color":"#c7b89b","diameter":3122,"note":"An icy shell covers a global ocean and makes Europa a key astrobiology target."},
+    "Ganymede": {"radius":2634.1,"distance":1070400,"period":7.155,"color":"#9a8877","diameter":5268,"note":"The largest moon in the Solar System and the only moon known to have its own magnetic field."},
+    "Callisto": {"radius":2410.3,"distance":1882700,"period":16.689,"color":"#756c65","diameter":4821,"note":"Ancient, heavily cratered terrain preserves a record of early Solar System impacts."},
+}
+JUPITER_FACTS = [
+    ("Cloud-top diameter","139,820 km"),("Mean distance from Sun","778.5 million km"),
+    ("Orbital period","11.86 Earth years"),("Rotation period","9 h 56 min"),
+    ("Known moons","95+ confirmed"),("Equatorial gravity","24.79 m/s²"),
+]
+def planet_position(name, day_offset=0):
+    p = PLANETS[name]
+    phase = 2 * math.pi * ((day_offset / p["period"]) % 1)
+    return p["a"] * math.cos(phase), p["a"] * math.sin(phase)
 
-elif mode == "💱 Forex Pro":
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.subheader("💹 Forex Pro")
-    forex_df = ForexEngine.get_live_data(use_real=st.session_state.use_real_forex)
-    st.session_state.forex_data = forex_df
-    summary = ForexEngine.get_summary(forex_df)
-    cols = st.columns(len(summary))
-    for i, row in summary.iterrows():
-        with cols[i]:
-            color = "#00ff88" if row["Change"] >= 0 else "#ff4b4b"
-            st.markdown(f"""<div class="metric-box">
-                <span style="font-size:18px;">{row['Pair']}</span><br>
-                <span style="font-size:24px; color:{color};">{row['Last']}</span><br>
-                <span style="font-size:14px; color:{color};">{row['Change']} ({row['Change %']})</span>
-            </div>""", unsafe_allow_html=True)
-    st.line_chart(forex_df.set_index("Time"))
-    pair_hist = st.selectbox("DB History", ForexEngine.PAIRS)
-    hist_df = ForexEngine.get_history(pair_hist, 30)
-    if not hist_df.empty:
-        st.line_chart(hist_df.set_index("timestamp"))
-    st.bar_chart(st.session_state.forex_volume.set_index("Time"))
-    st.table(ForexEngine.get_correlation_matrix(forex_df))
-    if st.button("🔄 Refresh Live Data"):
-        st.session_state.forex_data = ForexEngine.get_live_data(use_real=st.session_state.use_real_forex)
-        st.session_state.forex_volume = ForexEngine.get_volume()
-        st.rerun()
-    st.markdown('</div>', unsafe_allow_html=True)
+def orbit_figure(selected="Jupiter"):
+    fig = go.Figure()
+    theta = np.linspace(0, 2*np.pi, 360)
+    for name, p in PLANETS.items():
+        x, y = p["a"]*np.cos(theta), p["a"]*np.sin(theta)
+        fig.add_trace(go.Scatter(x=x,y=y,mode="lines",line=dict(color="rgba(135,158,190,.19)",width=1,dash="dot"),
+                                 hoverinfo="skip",showlegend=False))
+        px,py=planet_position(name, datetime.now(timezone.utc).timetuple().tm_yday)
+        size = 12 if name == selected else 7
+        fig.add_trace(go.Scatter(x=[px],y=[py],mode="markers+text",name=name,
+            text=[name],textposition="top center",textfont=dict(size=10,color="#dbe6f5"),
+            marker=dict(size=size,color=p["color"],line=dict(width=1,color="#eaf3ff")),
+            hovertemplate=f"<b>{name}</b><br>Approx. orbital radius: {p['a']} AU<extra></extra>"))
+    fig.add_trace(go.Scatter(x=[0],y=[0],mode="markers",name="Sun",
+        marker=dict(size=19,color="#ffc66d",line=dict(color="#fff1c8",width=1)),
+        hovertemplate="Sun<extra></extra>"))
+    fig.update_layout(height=440,margin=dict(l=10,r=10,t=10,b=10),paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",font=dict(color="#b9c7da",family="Manrope"),
+        xaxis=dict(visible=False,scaleanchor="y",scaleratio=1),yaxis=dict(visible=False),
+        legend=dict(orientation="h",y=-.08,font=dict(size=9)),showlegend=False)
+    return fig
 
-elif mode == "₿ Crypto Tracker":
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.subheader("₿ Live Crypto Prices")
-    live_df = st.session_state.crypto_live_prices
-    if live_df is not None:
-        cols = st.columns(len(live_df))
-        for i, row in live_df.iterrows():
-            with cols[i]:
-                change_color = "green" if row["24h Change %"] >= 0 else "red"
-                st.markdown(f"""<div class="metric-box">
-                    <span style="font-size:18px;">{row['Coin']}</span><br>
-                    <span style="font-size:22px;">${row['Price (USD)']:,.2f}</span><br>
-                    <span style="color:{change_color};">{row['24h Change %']}%</span>
-                </div>""", unsafe_allow_html=True)
-    else:
-        st.warning("Could not fetch prices.")
-    if st.button("🔄 Refresh Crypto"):
-        st.session_state.crypto_live_prices = CryptoEngine.fetch_prices()
-        st.rerun()
-    coin_hist = st.selectbox("Select coin", CRYPTO_COINS, format_func=lambda x: CRYPTO_NAMES[x])
-    hist = CryptoEngine.get_historical(coin_hist, 7)
-    if hist is not None:
-        st.line_chart(hist)
-    with st.expander("🥩 Crypto Staking Simulator"):
-        stake_coin = st.selectbox("Coin to stake", CRYPTO_COINS, format_func=lambda x: CRYPTO_NAMES[x])
-        stake_amount = st.number_input("Amount", min_value=0.01, value=1.0)
-        apy = st.slider("Estimated APY (%)", 0.0, 50.0, 5.0)
-        days = st.slider("Staking period (days)", 1, 365, 30)
-        earnings = stake_amount * (apy/100) * (days/365)
-        st.metric("Estimated Earnings", f"${earnings:,.2f}")
-    st.markdown('</div>', unsafe_allow_html=True)
+def moon_orbit_figure(selected="Europa"):
+    fig=go.Figure()
+    theta=np.linspace(0,2*np.pi,300)
+    for name,m in MOONS.items():
+        r=m["distance"]/100000
+        fig.add_trace(go.Scatter(x=r*np.cos(theta),y=r*np.sin(theta),mode="lines",
+            line=dict(color="rgba(148,163,184,.24)",dash="dot",width=1),showlegend=False,hoverinfo="skip"))
+        phase=2*np.pi*((datetime.now(timezone.utc).timestamp()/86400)/m["period"]%1)
+        x,y=r*np.cos(phase),r*np.sin(phase)
+        fig.add_trace(go.Scatter(x=[x],y=[y],mode="markers+text",name=name,text=[name],
+            textposition="top center",textfont=dict(color="#dce7f5",size=11),
+            marker=dict(size=13 if name==selected else 9,color=m["color"],line=dict(color="#f8fafc",width=1)),
+            hovertemplate=f"<b>{name}</b><br>Mean distance: {m['distance']:,} km<extra></extra>"))
+    fig.add_trace(go.Scatter(x=[0],y=[0],mode="markers",name="Jupiter",
+        marker=dict(size=33,color="#c99466",line=dict(color="#f4d2a8",width=2)),
+        hovertemplate="Jupiter<extra></extra>"))
+    fig.update_layout(height=380,margin=dict(l=8,r=8,t=10,b=10),paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",font=dict(color="#b9c7da"),
+        xaxis=dict(visible=False,scaleanchor="y",scaleratio=1),yaxis=dict(visible=False),showlegend=False)
+    return fig
 
-elif mode == "🤖 Jup AI":
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.subheader("🤖 Jup AI · Trading Intelligence")
-    sentiment = fetch_market_sentiment()
-    st.metric("News Sentiment", "Bullish" if sentiment>0 else "Bearish" if sentiment<0 else "Neutral")
-    news = [
-        "Fed signals possible rate cut in next meeting.",
-        "Oil prices surge on supply disruption fears.",
-        "BTC whales accumulate ahead of halving event.",
-        "UGX weakens on political uncertainty."
-    ]
-    for item in news:
-        st.info(item)
-    market = st.radio("Market", ["Forex", "Crypto"], horizontal=True)
-    if market == "Forex":
-        pair = st.selectbox("Select currency pair", ForexEngine.PAIRS)
-        df = st.session_state.forex_data
-        signals = TradingSignals.generate_signals(df, pair)
-        buy_signals = sum(1 for s in signals if s[0]=="BUY")
-        sell_signals = sum(1 for s in signals if s[0]=="SELL")
-        if buy_signals > sell_signals:
-            decision = "BUY"
-        elif sell_signals > buy_signals:
-            decision = "SELL"
-        else:
-            decision = "HOLD"
-        st.markdown(f"### Decision: **{decision}**")
-        prices = df[pair].values
-        equity = backtest_rsi_strategy(prices)
-        st.line_chart(pd.DataFrame({"Equity": equity}))
-    else:
-        coin = st.selectbox("Select coin", CRYPTO_COINS, format_func=lambda x: CRYPTO_NAMES[x])
-        live = st.session_state.crypto_live_prices
-        if live is not None:
-            row = live[live['Coin']==CRYPTO_NAMES[coin]]
-            if not row.empty:
-                change = row.iloc[0]['24h Change %']
-                if change > 3:
-                    decision = "SELL"
-                elif change < -3:
-                    decision = "BUY"
-                else:
-                    decision = "HOLD"
-                st.markdown(f"### Decision: **{decision}**")
-    st.markdown('</div>', unsafe_allow_html=True)
+def relay_network_figure():
+    nodes={"Earth":(0,0),"L1 relay":(1.5,1.0),"Jupiter orbiter":(3.4,.25),"Europa probe":(4.8,1.25),"Deep-space array":(3.1,-1.15)}
+    edges=[("Earth","L1 relay"),("L1 relay","Jupiter orbiter"),("Jupiter orbiter","Europa probe"),("Jupiter orbiter","Deep-space array")]
+    fig=go.Figure()
+    for a,b in edges:
+        fig.add_trace(go.Scatter(x=[nodes[a][0],nodes[b][0]],y=[nodes[a][1],nodes[b][1]],
+            mode="lines",line=dict(color="rgba(86,217,245,.42)",width=2,dash="dash"),hoverinfo="skip",showlegend=False))
+    for name,(x,y) in nodes.items():
+        fig.add_trace(go.Scatter(x=[x],y=[y],mode="markers+text",text=[name],textposition="top center",
+            textfont=dict(color="#dce7f5",size=10),marker=dict(size=19 if name=="Jupiter orbiter" else 14,
+            color="#f3bd69" if name=="Jupiter orbiter" else "#56d9f5",line=dict(color="#eaf6ff",width=1)),
+            hovertemplate=f"<b>{name}</b><extra></extra>",showlegend=False))
+    fig.update_layout(height=300,margin=dict(l=10,r=10,t=15,b=10),paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",xaxis=dict(visible=False),yaxis=dict(visible=False),showlegend=False)
+    return fig
 
-elif mode == "📈 Trading":
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.subheader("📈 Virtual Trading Terminal")
-    balance = MobileWallet.get_balance(st.session_state.username)
-    st.metric("Available Capital", f"${balance:,.2f}")
+# ---------------------------------------------------------------------------
+# SIDEBAR / NAVIGATION
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown('<div class="jup-brand"><div class="jup-mark">♃</div><div><div class="jup-name">JUPITOR</div><div class="jup-sub">CELESTIAL LABORATORY</div></div></div>',unsafe_allow_html=True)
+    st.markdown('<span class="pill"><span class="status-dot"></span>MISSION SYSTEM READY</span>',unsafe_allow_html=True)
+    st.markdown("---")
+    page=st.radio("MISSION CONTROL",[
+        "Overview","Solar System","Jupiter","Galilean Moons","Orbital Laboratory","6G Relay Network","Mission Data"
+    ],label_visibility="visible")
+    st.markdown("---")
+    st.markdown('<div class="eyebrow">MISSION CLOCK · UTC</div>',unsafe_allow_html=True)
+    st.markdown(f"**{datetime.now(timezone.utc).strftime('%H:%M:%S')}**")
+    st.caption(datetime.now(timezone.utc).strftime("%d %B %Y"))
+    st.markdown("---")
+    st.caption("JUPITOR · CELESTIAL GRAVITY & GALILEAN MOONS LABORATORY")
+    st.caption("Scientific visualization build 1.0")
 
-    with st.expander("➕ New Trade"):
-        market = st.selectbox("Market", ["Forex", "Crypto"])
-        if market == "Forex":
-            symbol = st.selectbox("Pair", ForexEngine.PAIRS)
-            latest_price = st.session_state.forex_data.iloc[-1][symbol]
-        else:
-            symbol = st.selectbox("Coin", CRYPTO_COINS, format_func=lambda x: CRYPTO_NAMES[x])
-            live = st.session_state.crypto_live_prices
-            if live is not None:
-                row = live[live['Coin']==CRYPTO_NAMES[symbol]]
-                latest_price = row.iloc[0]['Price (USD)'] if not row.empty else 0
-            else:
-                latest_price = 0
-        trade_type = st.selectbox("Direction", ["buy", "sell"])
-        amount = st.number_input("Amount (units)", min_value=0.01, value=1.0, step=0.1)
-        leverage = st.selectbox("Leverage", [1, 2, 5, 10], index=0)
-        stop_loss = st.number_input("Stop‑Loss price (optional)", value=0.0, step=0.01)
-        take_profit = st.number_input("Take‑Profit price (optional)", value=0.0, step=0.01)
-        total_value = amount * latest_price * leverage
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric("Current Price", f"${latest_price:,.4f}")
-        with col2:
-            st.metric("Total Exposure", f"${total_value:,.2f}")
-        if st.button("Execute Trade"):
-            if total_value > balance:
-                st.error("Insufficient balance.")
-            else:
-                TradingModule.open_trade(
-                    st.session_state.username, symbol, trade_type, amount, latest_price, leverage,
-                    stop_loss if stop_loss > 0 else None,
-                    take_profit if take_profit > 0 else None)
-                st.success(f"{trade_type.upper()} order placed.")
-                st.rerun()
+# ---------------------------------------------------------------------------
+# SHARED HEADER
+# ---------------------------------------------------------------------------
+st.markdown(f'<div class="eyebrow">JOVIAN EXPLORATION PROGRAM / {page.upper()}</div>',unsafe_allow_html=True)
+if page=="Overview":
+    st.markdown("""
+    <div class="hero">
+      <div class="eyebrow">DEEP SPACE · PLANETARY SCIENCE · COMMUNICATIONS</div>
+      <div class="hero-title">Celestial Gravity &<br>Galilean Moons Laboratory</div>
+      <div class="hero-copy">A unified mission-control workspace for exploring planetary motion,
+      Jupiter's system, orbital mechanics and a conceptual deep-space relay architecture.</div>
+      <div style="margin-top:17px"><span class="pill">JOVIAN SYSTEM</span>&nbsp; <span class="pill pill-gold">EXPLORATION MODE</span></div>
+    </div>
+    """,unsafe_allow_html=True)
+    st.write("")
+    c1,c2,c3,c4=st.columns(4)
+    c1.metric("Jupiter orbital radius","5.203 AU","778.5 million km")
+    c2.metric("Jovian day","9h 56m","rapid rotation")
+    c3.metric("Galilean moons","4","major moons")
+    c4.metric("Relay architecture","5 nodes","concept model")
+    left,right=st.columns([1.55,1])
+    with left:
+        st.markdown("### Solar system navigation")
+        st.plotly_chart(orbit_figure(),use_container_width=True,config={"displayModeBar":False})
+        st.caption("Simplified heliocentric orbit visualization. Distances are in astronomical units; not to scale in physical display.")
+    with right:
+        st.markdown("### Jupiter · mission target")
+        st.markdown('<div class="panel"><div class="panel-title">The gas giant</div><div class="panel-sub">Jupiter dominates the outer planetary system with immense gravity, a complex magnetosphere and a diverse satellite system.</div></div>',unsafe_allow_html=True)
+        for label,value in JUPITER_FACTS[:4]:
+            st.markdown(f'<div style="display:flex;justify-content:space-between;padding:10px 2px;border-bottom:1px solid rgba(148,163,184,.12)"><span style="color:#91a1b9;font-size:.8rem">{label}</span><b style="font: .8rem DM Mono,monospace">{value}</b></div>',unsafe_allow_html=True)
+    st.markdown("### Mission modules")
+    cards=st.columns(3)
+    modules=[("01","Solar System","Explore planetary positions and orbital periods."),("02","Galilean Moons","Compare Io, Europa, Ganymede and Callisto."),("03","Orbital Laboratory","Adjust orbital parameters and inspect model outputs.")]
+    for col,(num,title,desc) in zip(cards,modules):
+        with col:
+            st.markdown(f'<div class="panel"><div class="eyebrow">MODULE {num}</div><div class="panel-title" style="margin-top:9px">{title}</div><div class="panel-sub">{desc}</div></div>',unsafe_allow_html=True)
 
-    positions = TradingModule.get_open_positions(st.session_state.username)
-    if not positions.empty:
-        total_exposure = 0
-        for _, pos in positions.iterrows():
-            total_exposure += pos['amount'] * pos['open_price'] * pos['leverage']
-        st.metric("Total Exposure", f"${total_exposure:,.2f}")
-        st.metric("Margin Level", f"{(balance / total_exposure * 100) if total_exposure else 100:.1f}%")
+elif page=="Solar System":
+    st.title("Solar System Explorer")
+    st.write("Planetary positions and orbital characteristics across the eight major planets.")
+    selected=st.selectbox("Focus body",list(PLANETS.keys()),index=4)
+    a,b=st.columns([1.5,1])
+    with a:
+        st.plotly_chart(orbit_figure(selected),use_container_width=True,config={"displayModeBar":False})
+    with b:
+        p=PLANETS[selected]
+        st.markdown(f'<div class="panel"><div class="eyebrow">SELECTED BODY</div><div class="panel-title" style="font-size:1.5rem;margin-top:8px">{selected}</div><div class="panel-sub">{p["type"]}</div></div>',unsafe_allow_html=True)
+        st.metric("Mean orbital radius",f'{p["a"]:.3f} AU')
+        st.metric("Orbital period",f'{p["period"]:,.1f} days')
+        st.metric("Diameter",f'{p["diameter"]:,} km')
+        st.metric("Known moons",str(p["moons"]))
+    rows=[{"Planet":n,"Class":p["type"],"Orbit (AU)":p["a"],"Period (days)":p["period"],"Diameter (km)":p["diameter"],"Moons":p["moons"]} for n,p in PLANETS.items()]
+    st.markdown("### Planetary reference table")
+    st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
 
-    st.subheader("📊 Open Positions")
-    if not positions.empty:
-        for idx, pos in positions.iterrows():
-            with st.container():
-                cols = st.columns([2,1,1,1,1,1])
-                with cols[0]:
-                    st.write(f"**{pos['symbol']}** ({pos['trade_type']})")
-                with cols[1]:
-                    st.write(f"Open: {pos['open_price']}")
-                with cols[2]:
-                    st.write(f"Amount: {pos['amount']}")
-                with cols[3]:
-                    if pos['symbol'] in ForexEngine.PAIRS:
-                        current_price = st.session_state.forex_data.iloc[-1][pos['symbol']]
-                    else:
-                        live = st.session_state.crypto_live_prices
-                        if live is not None:
-                            row = live[live['Coin']==CRYPTO_NAMES.get(pos['symbol'], '')]
-                            current_price = row.iloc[0]['Price (USD)'] if not row.empty else pos['open_price']
-                        else:
-                            current_price = pos['open_price']
-                    upnl = (current_price - pos['open_price']) * pos['amount'] * pos['leverage'] if pos['trade_type']=='buy' else (pos['open_price'] - current_price) * pos['amount'] * pos['leverage']
-                    color = "green" if upnl >=0 else "red"
-                    st.markdown(f"Unreal. P&L: <span style='color:{color}'>${upnl:.2f}</span>", unsafe_allow_html=True)
-                with cols[4]:
-                    if st.button("Close", key=f"close_{pos['id']}"):
-                        result, msg = TradingModule.close_trade(pos['id'], current_price)
-                        if result:
-                            st.success(msg)
-                        else:
-                            st.error(msg)
-                        st.rerun()
-    else:
-        st.info("No open positions.")
+elif page=="Jupiter":
+    st.title("Jupiter Mission Profile")
+    st.markdown('<div class="hero"><div class="eyebrow">TARGET BODY · JUPITER</div><div class="hero-title">The giant of the outer Solar System</div><div class="hero-copy">A rapidly rotating gas giant with powerful gravity, intense radiation belts and a remarkable family of moons.</div></div>',unsafe_allow_html=True)
+    st.write("")
+    cols=st.columns(3)
+    for i,(label,value) in enumerate(JUPITER_FACTS):
+        cols[i%3].metric(label,value)
+    l,r=st.columns([1.2,1])
+    with l:
+        st.markdown("### Jovian system overview")
+        st.markdown('<div class="panel"><div class="panel-title">Atmosphere</div><div class="panel-sub">Alternating cloud bands, powerful jet streams and long-lived storms shape Jupiter\'s visible atmosphere. The Great Red Spot is a persistent anticyclonic storm.</div></div>',unsafe_allow_html=True)
+        st.markdown('<div class="panel"><div class="panel-title">Magnetosphere</div><div class="panel-sub">Jupiter has the strongest planetary magnetic field in the Solar System, producing an extensive magnetosphere and intense radiation environment.</div></div>',unsafe_allow_html=True)
+        st.markdown('<div class="panel"><div class="panel-title">Exploration context</div><div class="panel-sub">NASA\'s Juno mission studies Jupiter\'s gravity, magnetic field, atmosphere and interior. Europa Clipper is designed to investigate Europa\'s habitability potential.</div></div>',unsafe_allow_html=True)
+    with r:
+        st.markdown("### Galilean system")
+        st.plotly_chart(moon_orbit_figure(),use_container_width=True,config={"displayModeBar":False})
+        st.caption("Moon orbital distances are scaled for legibility. Orbital phases are illustrative.")
 
-    st.subheader("🔔 Set Price Alert")
-    with st.form("alert_form"):
-        alert_symbol = st.selectbox("Symbol", ForexEngine.PAIRS + list(CRYPTO_NAMES.values()))
-        alert_price = st.number_input("Target price", value=0.0)
-        alert_direction = st.selectbox("When price is", ["above", "below"])
-        if st.form_submit_button("Create Alert"):
-            conn = get_db_connection()
-            c = conn.cursor()
-            c.execute("INSERT INTO alerts (username, symbol, price, direction) VALUES (?, ?, ?, ?)",
-                      (st.session_state.username, alert_symbol, alert_price, alert_direction))
-            conn.commit()
-            st.success("Alert set!")
+elif page=="Galilean Moons":
+    st.title("Galilean Moons Observatory")
+    st.write("Four major satellites discovered by Galileo Galilei in 1610. Select a moon to inspect its orbital and physical profile.")
+    selected=st.selectbox("Select satellite",list(MOONS.keys()),index=1)
+    cols=st.columns(4)
+    for col,(name,m) in zip(cols,MOONS.items()):
+        with col:
+            active=name==selected
+            st.markdown(f'<div class="moon-card" style="border-color:{"rgba(86,217,245,.65)" if active else "rgba(148,163,184,.16)"}"><div class="moon-orb" style="background:radial-gradient(circle at 32% 28%,#f4e6c5,{m["color"]} 55%,#343b48 100%)"></div><div class="panel-title">{name}</div><div class="panel-sub">{m["period"]} day orbit</div></div>',unsafe_allow_html=True)
+    st.write("")
+    l,r=st.columns([1.1,1])
+    m=MOONS[selected]
+    with l:
+        st.markdown(f"### {selected} profile")
+        st.metric("Mean orbital distance",f'{m["distance"]:,} km')
+        st.metric("Orbital period",f'{m["period"]:.3f} days')
+        st.metric("Mean radius",f'{m["radius"]:,.1f} km')
+        st.metric("Diameter",f'{m["diameter"]:,} km')
+        st.markdown(f'<div class="panel"><div class="eyebrow">SCIENCE NOTE</div><div class="panel-sub" style="margin-top:8px;color:#d8e3f2">{m["note"]}</div></div>',unsafe_allow_html=True)
+    with r:
+        st.markdown("### Orbital configuration")
+        st.plotly_chart(moon_orbit_figure(selected),use_container_width=True,config={"displayModeBar":False})
+        st.caption("Relative orbital geometry is simplified and is not a navigation ephemeris.")
+    st.markdown("### Comparative science data")
+    moon_df=pd.DataFrame([{"Moon":n,"Mean distance (km)":x["distance"],"Period (days)":x["period"],"Radius (km)":x["radius"],"Diameter (km)":x["diameter"]} for n,x in MOONS.items()])
+    st.dataframe(moon_df,use_container_width=True,hide_index=True)
 
-    st.subheader("📜 Trade History")
-    history = TradingModule.get_trade_history(st.session_state.username)
-    if not history.empty:
-        csv = history.to_csv(index=False)
-        b64 = base64.b64encode(csv.encode()).decode()
-        href = f'<a href="data:file/csv;base64,{b64}" download="trades.csv">📥 Download CSV</a>'
-        st.markdown(href, unsafe_allow_html=True)
-        st.dataframe(history[['symbol','trade_type','open_price','close_price','amount','leverage','pnl','status','timestamp']], use_container_width=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+elif page=="Orbital Laboratory":
+    st.title("Orbital Mechanics Laboratory")
+    st.write("Explore a two-body circular-orbit approximation. Adjust altitude and central-body assumptions to see how orbital period changes.")
+    c1,c2=st.columns(2)
+    with c1:
+        body=st.selectbox("Central body",["Earth","Jupiter"],index=1)
+        altitude=st.slider("Orbital altitude (km)",100,2_000_000,500_000,step=10_000)
+        inclination=st.slider("Inclination (degrees)",0,180,45)
+    with c2:
+        mass={"Earth":5.972e24,"Jupiter":1.898e27}[body]
+        radius={"Earth":6371.0,"Jupiter":69911.0}[body]
+        mu=6.67430e-20*mass
+        orbital_radius=radius+altitude
+        period_seconds=2*math.pi*math.sqrt((orbital_radius**3)/mu)
+        velocity=math.sqrt(mu/orbital_radius)
+        st.metric("Circular orbital period",f"{period_seconds/3600:.2f} hours")
+        st.metric("Orbital velocity",f"{velocity:.2f} km/s")
+        st.metric("Orbital radius",f"{orbital_radius:,.0f} km")
+    theta=np.linspace(0,2*np.pi,300)
+    fig=go.Figure()
+    fig.add_trace(go.Scatter(x=orbital_radius*np.cos(theta),y=orbital_radius*np.sin(theta),mode="lines",line=dict(color="#56d9f5",width=2),name="Orbit"))
+    fig.add_trace(go.Scatter(x=[0],y=[0],mode="markers",marker=dict(size=34,color="#d6a477"),name=body))
+    fig.add_trace(go.Scatter(x=[orbital_radius],y=[0],mode="markers",marker=dict(size=11,color="#65dfb2"),name="Spacecraft"))
+    fig.update_layout(height=380,margin=dict(l=10,r=10,t=10,b=10),paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",font=dict(color="#b9c7da"),xaxis=dict(title="x (km)",scaleanchor="y"),yaxis=dict(title="y (km)"))
+    st.plotly_chart(fig,use_container_width=True,config={"displayModeBar":False})
+    st.markdown(f'<div class="panel"><div class="eyebrow">MODEL ASSUMPTIONS</div><div class="panel-sub">Ideal circular two-body orbit; spherical central body; no atmospheric drag, oblateness, third-body perturbations or radiation pressure. Inclination setting: {inclination}° (reported for mission configuration; 2D plot is illustrative).</div></div>',unsafe_allow_html=True)
+    st.warning("Educational approximation only. Do not use these values for spacecraft navigation or mission operations.")
 
-elif mode == "💳 Mobile Wallet":
-    st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-    st.subheader("💳 Mobile Wallet")
-    balance = MobileWallet.get_balance(st.session_state.username)
-    st.metric("Current Balance", f"${balance:,.2f}")
-    with st.expander("⚡ Instant Top‑Up (Simulated)"):
-        quick_amount = st.number_input("Amount to add", min_value=1.0, value=100.0, step=10.0)
-        if st.button("Add Funds Now"):
-            ref = f"TOPUP{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            conn = get_db_connection()
-            c = conn.cursor()
-            c.execute('''INSERT INTO wallet_transactions
-                         (username, type, amount, phone, provider, reference, status, timestamp)
-                         VALUES (?, 'deposit', ?, 'instant', 'Simulated', ?, 'completed', ?)''',
-                      (st.session_state.username, quick_amount, ref, datetime.now().isoformat()))
-            conn.commit()
-            st.success(f"${quick_amount:,.2f} added!")
-            st.rerun()
-    tab1, tab2 = st.tabs(["💰 Deposit", "💸 Withdraw"])
+elif page=="6G Relay Network":
+    st.title("Deep-Space 6G Relay Architecture")
+    st.write("Conceptual communications topology for a future Earth-to-Jovian exploration network.")
+    c1,c2,c3,c4=st.columns(4)
+    c1.metric("Network nodes","5","concept topology")
+    c2.metric("Relay hops","3","Earth to probe")
+    c3.metric("Link state","Conceptual","not connected")
+    c4.metric("Service class","Deep space","architecture study")
+    l,r=st.columns([1.45,1])
+    with l:
+        st.markdown("### Network topology")
+        st.plotly_chart(relay_network_figure(),use_container_width=True,config={"displayModeBar":False})
+    with r:
+        st.markdown("### Link architecture")
+        for name,desc in [
+            ("Earth ground segment","Mission operations, uplink scheduling and science-data reception."),
+            ("L1 relay concept","Intermediate relay node for architecture and latency studies."),
+            ("Jupiter orbiter","Local data aggregation and store-and-forward relay."),
+            ("Europa probe","Surface or low-altitude science platform concept."),
+        ]:
+            st.markdown(f'<div class="panel"><div class="panel-title">{name}</div><div class="panel-sub">{desc}</div></div>',unsafe_allow_html=True)
+    st.info("This is a conceptual network visualization. It does not represent a deployed 6G network, measured link budget or live spacecraft connection.")
+    with st.expander("Link-budget study inputs"):
+        freq=st.number_input("Carrier frequency (GHz)",min_value=.1,max_value=300.0,value=26.0,step=.1)
+        distance=st.number_input("Range (million km)",min_value=.001,max_value=1000.0,value=780.0,step=1.0)
+        tx=st.number_input("Transmit power (dBm)",min_value=-30.0,max_value=80.0,value=40.0,step=1.0)
+        gain=st.number_input("Combined antenna gain (dBi)",min_value=0.0,max_value=120.0,value=70.0,step=1.0)
+        fspl=92.45+20*math.log10(freq)+20*math.log10(distance)
+        rx=tx+gain-fspl
+        st.metric("Free-space path loss",f"{fspl:.2f} dB")
+        st.metric("Ideal received power",f"{rx:.2f} dBm")
+        st.caption("Illustrative free-space calculation. Atmospheric, pointing, polarization, implementation, coding and noise effects are excluded.")
+
+elif page=="Mission Data":
+    st.title("Mission Data & Reference Library")
+    st.write("Reference parameters used by the visual models in this build.")
+    tab1,tab2,tab3=st.tabs(["Planets","Galilean moons","Model notes"])
     with tab1:
-        with st.form("deposit_form"):
-            phone = st.text_input("Phone number")
-            amount = st.number_input("Amount", min_value=1.0, step=10.0)
-            provider = st.selectbox("Provider", MobileWallet.PROVIDERS)
-            if st.form_submit_button("Request Deposit"):
-                ref = MobileWallet.deposit_request(st.session_state.username, phone, amount, provider)
-                st.session_state.deposit_ref = ref
-                st.success(f"Reference: {ref}")
-        if 'deposit_ref' in st.session_state:
-            confirm_ref = st.text_input("Confirm reference", key="dep_confirm")
-            if st.button("✅ Confirm Deposit"):
-                if confirm_ref == st.session_state.deposit_ref:
-                    MobileWallet.confirm_deposit(confirm_ref)
-                    st.success("Deposit confirmed!")
-                    del st.session_state.deposit_ref
-                    st.rerun()
-                else:
-                    st.error("Invalid reference")
+        st.dataframe(pd.DataFrame([{"Body":n,**p} for n,p in PLANETS.items()]),use_container_width=True,hide_index=True)
     with tab2:
-        with st.form("withdraw_form"):
-            phone = st.text_input("Phone number", key="w_phone")
-            amount = st.number_input("Amount", min_value=1.0, step=10.0, key="w_amount")
-            provider = st.selectbox("Provider", MobileWallet.PROVIDERS, key="w_provider")
-            if st.form_submit_button("Request Withdrawal"):
-                ref, msg = MobileWallet.withdraw_request(st.session_state.username, phone, amount, provider)
-                if ref is None:
-                    st.error(msg)
-                else:
-                    st.session_state.withdraw_ref = ref
-                    st.success(f"Reference: {ref}")
-        if 'withdraw_ref' in st.session_state:
-            confirm_ref = st.text_input("Confirm reference", key="wth_confirm")
-            if st.button("✅ Confirm Withdrawal"):
-                if confirm_ref == st.session_state.withdraw_ref:
-                    MobileWallet.confirm_withdrawal(confirm_ref)
-                    st.success("Withdrawal successful!")
-                    del st.session_state.withdraw_ref
-                    st.rerun()
-                else:
-                    st.error("Invalid reference")
-    st.subheader("Transaction History")
-    txn_df = MobileWallet.get_transactions(st.session_state.username)
-    if not txn_df.empty:
-        def color_status(val):
-            color = 'green' if val == 'completed' else 'orange'
-            return f'color: {color}'
-        styled = txn_df.style.map(color_status, subset=['status'])
-        st.dataframe(styled, use_container_width=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.dataframe(pd.DataFrame([{"Moon":n,**m} for n,m in MOONS.items()]),use_container_width=True,hide_index=True)
+    with tab3:
+        st.markdown("""
+        **Ephemeris visualization**
+        - Planetary orbits use mean orbital radii and periods with a simplified circular model.
+        - Displayed planetary positions are approximate phase estimates, not JPL Horizons ephemerides.
+        - Moon orbital phases are illustrative and not synchronized to a high-precision epoch.
 
-# ------------------------------------------------------------------
-# LEADERBOARD
-# ------------------------------------------------------------------
-if st.button("🏆 Leaderboard"):
-    conn = get_db_connection()
-    users = get_all_users()
-    balances = [(row['username'], MobileWallet.get_balance(row['username'])) for _, row in users.iterrows()]
-    balances.sort(key=lambda x: x[1], reverse=True)
-    st.subheader("Top Traders")
-    for i, (user, bal) in enumerate(balances[:10]):
-        st.write(f"{i+1}. {user}: ${bal:,.2f}")
+        **Orbital laboratory**
+        - Circular two-body approximation using standard gravitational parameter estimates.
+        - No perturbation, drag, oblateness or radiation-pressure modelling.
+
+        **Communications**
+        - Relay diagram is an architectural concept, not an operational network.
+        - Free-space path loss uses the simplified Friis equation in dB.
+        """)
+    csv=pd.DataFrame([{"Planet":n,**p} for n,p in PLANETS.items()]).to_csv(index=False).encode("utf-8")
+    st.download_button("Download planetary reference CSV",data=csv,file_name="jupitor_planetary_reference.csv",mime="text/csv")
+
+st.markdown('<div class="footer">JUPITOR · CELESTIAL GRAVITY & GALILEAN MOONS LABORATORY · SCIENTIFIC VISUALIZATION / NOT FLIGHT SOFTWARE</div>',unsafe_allow_html=True)
