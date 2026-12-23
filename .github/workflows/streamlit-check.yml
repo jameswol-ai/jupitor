@@ -1,0 +1,29 @@
+name: Streamlit application checks
+
+on:
+  pull_request:
+    paths:
+      - "streamlit_app.py"
+      - "requirements.txt"
+      - ".github/workflows/streamlit-check.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "streamlit_app.py"
+      - "requirements.txt"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile application
+        run: python -m py_compile streamlit_app.py
+      - name: Smoke-test imports
+        run: python -c "import streamlit, pandas, numpy, plotly; print('JUPITOR dependencies OK')"
